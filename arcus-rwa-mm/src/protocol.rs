@@ -8,9 +8,21 @@ use std::collections::HashMap;
 #[derive(Debug, Serialize)]
 pub struct WsPostEnvelope<T: Serialize> {
     #[serde(rename = "type")]
-    pub msg_type: &'static str, // "post"
-    pub id: String,
+    pub msg_type: &'static str, // "get" | "post"
+    /// Arcus rejects string ids on type "get" and "post"; this must be a JSON integer.
+    pub id: u64,
     pub request: WsSignedRequest<T>,
+}
+
+/// Correlate a get/post ack with the integer id we sent.
+/// The server echoes `id` as a JSON integer. A decimal string of that same
+/// integer still matches, so a stringified echo is not dropped.
+pub(crate) fn ws_ack_id_matches(msg: &Value, req_id: u64) -> bool {
+    match msg.get("id") {
+        Some(Value::Number(n)) => n.as_u64() == Some(req_id),
+        Some(Value::String(s)) => s.parse::<u64>().ok() == Some(req_id),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -205,4 +217,52 @@ pub struct PositionRecord {
 pub enum PositionsPayload {
     SnapshotMap(HashMap<String, PositionRecord>),
     StreamList(Vec<PositionRecord>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_envelope(msg_type: &'static str, id: u64) -> WsPostEnvelope<Value> {
+        WsPostEnvelope {
+            msg_type,
+            id,
+            request: WsSignedRequest {
+                action: "placeOrder",
+                payload: serde_json::json!({}),
+                api_key: "k".to_owned(),
+                timestamp: "1".to_owned(),
+                signature: "s".to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn get_and_post_ids_serialize_as_json_integers() {
+        for msg_type in ["get", "post"] {
+            let raw = serde_json::to_string(&sample_envelope(msg_type, 42)).unwrap();
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(v["type"], msg_type);
+            assert!(v["id"].is_u64(), "id must be a JSON integer, got {raw}");
+            assert_eq!(v["id"].as_u64(), Some(42));
+            assert!(
+                !raw.contains("\"id\":\""),
+                "id must not be a JSON string: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn ack_matches_numeric_request_id() {
+        let ack: Value = serde_json::from_str(r#"{"id":7,"status":202}"#).unwrap();
+        assert!(ws_ack_id_matches(&ack, 7));
+        assert!(!ws_ack_id_matches(&ack, 8));
+        // The old "p-1" / "c-1" / "sc-arm" labels are not integer ids.
+        let legacy: Value = serde_json::json!({"id": "p-1"});
+        assert!(!ws_ack_id_matches(&legacy, 1));
+        // A stringified echo of the same integer still correlates.
+        let echoed: Value = serde_json::json!({"id": "7"});
+        assert!(ws_ack_id_matches(&echoed, 7));
+        assert!(!ws_ack_id_matches(&serde_json::json!({}), 7));
+    }
 }
