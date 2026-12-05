@@ -352,7 +352,9 @@ impl DualLedger {
             "fees_usd": self.total_fees_usd.round_dp(5).to_string(),
             "funding_usd": self.total_funding_usd.round_dp(5).to_string(),
             "closed_pnl_usd": self.total_closed_pnl_usd.round_dp(4).to_string(),
-            "net_realized_ledger_usd": net_realized_ledger.round_dp(4).to_string(),
+            // round_dp does not raise scale, so Display drops the trailing zero
+            // (0.098 stays "0.098"). Pin four places to match the 4dp ledger field.
+            "net_realized_ledger_usd": format!("{:.4}", net_realized_ledger.round_dp(4)),
             "exchange_equity_usd": exchange_equity.map(|v| v.round_dp(4).to_string()),
             "free_collateral_usd": free_collateral.map(|v| v.round_dp(4).to_string()),
             "rtt": rtt_map,
