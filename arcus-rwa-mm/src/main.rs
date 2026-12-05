@@ -1,3 +1,4 @@
+mod marketdata;
 mod strategy;
 mod auth;
 mod config;
