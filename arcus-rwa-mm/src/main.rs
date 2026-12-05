@@ -1,3 +1,4 @@
+mod execution;
 mod marketdata;
 mod strategy;
 mod auth;
