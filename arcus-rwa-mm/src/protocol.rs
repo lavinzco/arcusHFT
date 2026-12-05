@@ -76,7 +76,7 @@ pub struct CancelOrderBody {
 pub struct ScheduleCancelBody {
     pub address: String,
     pub account_index: u32,
-    pub time: Option<u64>, // None 序列化为 null，解除死人开关
+    pub time: Option<u64>, // epoch µs when armed; None serializes as null and disarms
 }
 
 // ============== REST /v1/time & /v1/markets ==============

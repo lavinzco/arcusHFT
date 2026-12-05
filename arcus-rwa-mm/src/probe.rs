@@ -215,6 +215,42 @@ fn probe_good_til_time_us(now_ns: u64) -> Result<u64> {
         .ok_or_else(|| anyhow!("probe goodTilTime overflow"))
 }
 
+/// Mainnet rejects a nearer scheduleCancel `time` with
+/// `400 InvalidField: "time must be at least 5000 ms in the future"`.
+/// `time` is an absolute epoch-microsecond deadline. The accepted window
+/// is 5 seconds through 5 minutes, inclusive.
+const PROBE_ARM_MIN_LEAD_US: u64 = 5_000 * 1_000;
+
+/// Host clock versus the exchange clock, plus the delay before validation.
+/// The probe stamps `time` from the local clock. A host that is behind the
+/// exchange fails the 5000 ms check if the lead is exactly 5 seconds.
+/// One second is above NTP skew and the arm request's travel time, and it
+/// does not push a 60-second lead near the 5-minute maximum.
+const PROBE_ARM_SKEW_MARGIN_US: u64 = 1_000 * 1_000;
+
+/// Lead used when arming the probe's dead man's switch, in epoch microseconds.
+///
+/// Arcus documents a typical refresh of now + 60s, inside the 5s–5min window.
+/// The probe disarms immediately after the arm ack; 60s leaves that disarm
+/// time to land before the switch fires (auto-fires are capped at 10 per UTC
+/// day). 60s is above the 5000 ms floor plus the skew margin.
+const PROBE_ARM_LEAD_US: u64 = 60 * 1_000_000;
+
+/// Upper bound from the scheduleCancel spec, in epoch microseconds.
+const PROBE_ARM_MAX_LEAD_US: u64 = 5 * 60 * 1_000_000;
+
+/// `time` for a probe scheduleCancel arm, as epoch microseconds.
+///
+/// The previous stamp was `(now_ns / 1_000_000) + 60_000`: epoch milliseconds
+/// plus 60 seconds. Mainnet reads `time` as epoch microseconds, so that value
+/// is in 1970 and fails the 5000 ms check. Only the probe path uses this helper.
+fn probe_schedule_cancel_time_us(now_ns: u64) -> Result<u64> {
+    let now_us = now_ns / 1_000;
+    now_us
+        .checked_add(PROBE_ARM_LEAD_US)
+        .ok_or_else(|| anyhow!("probe scheduleCancel time overflow"))
+}
+
 /// 2. --probe-rtt：在买一下方 4% 用 ~$10 跑 10 轮 ALO place -> cancel + 1 次 scheduleCancel 武装/解除闭环
 pub async fn run_probe_rtt(
     env: NetworkEnv,
@@ -513,14 +549,15 @@ pub async fn run_probe_rtt(
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
-    // scheduleCancel 武装 +60s 后强制解除（防消耗每日 10 次触发额度）
+    // scheduleCancel 武装（epoch µs，now+60s，满足 ≥5s 且 ≤5min）后强制解除
+    // （防消耗每日 10 次触发额度）
     if test_schedule_cancel {
         let arm_ts = now_ns();
-        let arm_time_ms = (arm_ts / 1_000_000) + 60_000;
+        let arm_time_us = probe_schedule_cancel_time_us(arm_ts)?;
         let arm_body = ScheduleCancelBody {
             address: creds.address.clone(),
             account_index: creds.account_index,
-            time: Some(arm_time_ms),
+            time: Some(arm_time_us),
         };
         let arm_val = serde_json::to_value(&arm_body)?;
         let (_pre, arm_sig) = signer.sign_scheme2(arm_ts, "scheduleCancel", Some(&arm_val))?;
@@ -615,7 +652,11 @@ fn print_rtt_summary(label: &str, samples: &mut [f64]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{probe_good_til_time_us, PROBE_GTT_ONE_MONTH_US, PROBE_GTT_SKEW_MARGIN_US};
+    use super::{
+        probe_good_til_time_us, probe_schedule_cancel_time_us, PROBE_ARM_LEAD_US,
+        PROBE_ARM_MAX_LEAD_US, PROBE_ARM_MIN_LEAD_US, PROBE_ARM_SKEW_MARGIN_US,
+        PROBE_GTT_ONE_MONTH_US, PROBE_GTT_SKEW_MARGIN_US,
+    };
 
     /// The offset mainnet rejected on 2026-12-05.
     const REJECTED_TEN_MINUTE_OFFSET_US: u64 = 600_000_000;
@@ -658,5 +699,49 @@ mod tests {
         );
         let lead_from_truncated_ns = gtt.saturating_mul(1_000) - truncated_us.saturating_mul(1_000);
         assert!(lead_from_truncated_ns / 1_000 >= PROBE_GTT_ONE_MONTH_US);
+    }
+
+    /// The stamp mainnet rejected on 2026-12-05: epoch milliseconds + 60s.
+    fn rejected_arm_time_ms(now_ns: u64) -> u64 {
+        (now_ns / 1_000_000) + 60_000
+    }
+
+    #[test]
+    fn probe_schedule_cancel_time_clears_five_second_floor_plus_skew_margin() {
+        let now_ns = 1_796_442_252_334_467_019_u64;
+        let now_us = now_ns / 1_000;
+        let arm = probe_schedule_cancel_time_us(now_ns).unwrap();
+
+        assert_eq!(arm, now_us + PROBE_ARM_LEAD_US);
+        assert!(arm >= now_us + PROBE_ARM_MIN_LEAD_US);
+        assert!(arm - (now_us + PROBE_ARM_MIN_LEAD_US) >= PROBE_ARM_SKEW_MARGIN_US);
+        assert!(arm - now_us <= PROBE_ARM_MAX_LEAD_US);
+
+        let rejected = rejected_arm_time_ms(now_ns);
+        assert!(rejected < now_us + PROBE_ARM_MIN_LEAD_US);
+        assert!(arm > rejected);
+    }
+
+    #[test]
+    fn probe_arm_lead_covers_the_floor_and_skew_margin_inside_five_minutes() {
+        assert_eq!(PROBE_ARM_MIN_LEAD_US, 5_000 * 1_000);
+        assert!(PROBE_ARM_SKEW_MARGIN_US >= 1_000 * 1_000);
+        assert!(PROBE_ARM_SKEW_MARGIN_US < PROBE_ARM_MIN_LEAD_US);
+        assert!(PROBE_ARM_LEAD_US >= PROBE_ARM_MIN_LEAD_US + PROBE_ARM_SKEW_MARGIN_US);
+        assert!(PROBE_ARM_LEAD_US <= PROBE_ARM_MAX_LEAD_US);
+        assert_eq!(PROBE_ARM_MAX_LEAD_US, 5 * 60 * 1_000_000);
+        // +60_000 on a millisecond clock is not 60s of microseconds.
+        assert!(60_000 < PROBE_ARM_MIN_LEAD_US);
+    }
+
+    #[test]
+    fn arm_microsecond_truncation_does_not_drop_below_the_five_second_floor() {
+        let now_ns = 1_700_000_000_000_000_999_u64;
+        let arm = probe_schedule_cancel_time_us(now_ns).unwrap();
+        let truncated_us = now_ns / 1_000;
+        assert_eq!(arm - truncated_us, PROBE_ARM_LEAD_US);
+        let lead_from_truncated_ns = arm.saturating_mul(1_000) - truncated_us.saturating_mul(1_000);
+        assert!(lead_from_truncated_ns / 1_000 >= PROBE_ARM_MIN_LEAD_US);
+        assert!(lead_from_truncated_ns / 1_000 - PROBE_ARM_MIN_LEAD_US >= PROBE_ARM_SKEW_MARGIN_US);
     }
 }
