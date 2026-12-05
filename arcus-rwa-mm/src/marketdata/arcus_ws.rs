@@ -27,6 +27,9 @@ pub struct StoredArcusBook {
     pub best_ask_size: Decimal,
     pub exchange_ts_us: u64,
     pub recv_ms: u64,
+    /// Incremental BBO delivery lag (recv_ms - exchange_ts_ms). Snapshots store 0.
+    /// `u64::MAX` means the public socket invalidated this book.
+    pub delivery_lag_ms: u64,
     pub last_sequence_id: Option<u64>,
 }
 
@@ -43,6 +46,13 @@ struct ArcusInnerState {
     books: HashMap<u32, StoredArcusBook>,
     guards: HashMap<u32, MarketGuardState>,
     rate_limit: Option<RateLimitSnapshot>,
+    ws_connected: bool,
+    last_ws_rx_ms: u64,
+}
+
+impl ArcusInnerState {
+    /// No public-WS bytes (subscribe ack, text, or pong) for this long → book is stale.
+    const PUBLIC_WS_MAX_SILENCE_MS: u64 = 5_000;
 }
 
 /// 线程安全的 Arcus 公共行情、风控保护与限流池状态存储
@@ -117,10 +127,19 @@ impl ArcusMarketStore {
         Ok(())
     }
 
+    pub async fn touch_ws_rx(&self, recv_ms: u64) {
+        let mut st = self.inner.write().await;
+        st.ws_connected = true;
+        st.last_ws_rx_ms = recv_ms;
+    }
+
     pub async fn mark_all_books_stale(&self) {
         let mut st = self.inner.write().await;
+        st.ws_connected = false;
+        st.last_ws_rx_ms = 0;
         for b in st.books.values_mut() {
-            b.recv_ms = 0; // 使 age_ms 立刻超过 800ms，触发安全停挂
+            b.recv_ms = 0;
+            b.delivery_lag_ms = u64::MAX;
         }
     }
 
@@ -135,12 +154,15 @@ impl ArcusMarketStore {
     pub async fn get_book_top(&self, market_id: u32, now_ms: u64) -> Option<ArcusBookTop> {
         let st = self.inner.read().await;
         let b = st.books.get(&market_id)?;
+        let ws_dead = !st.ws_connected
+            || st.last_ws_rx_ms == 0
+            || now_ms.saturating_sub(st.last_ws_rx_ms) > ArcusInnerState::PUBLIC_WS_MAX_SILENCE_MS;
         Some(ArcusBookTop {
             best_bid: b.best_bid,
             best_bid_size: b.best_bid_size,
             best_ask: b.best_ask,
             best_ask_size: b.best_ask_size,
-            age_ms: now_ms.saturating_sub(b.recv_ms),
+            age_ms: if ws_dead { u64::MAX } else { b.delivery_lag_ms },
         })
     }
 
@@ -170,7 +192,15 @@ impl ArcusMarketStore {
         };
 
         match channel {
-            "bbo" => self.handle_bbo(val.get("id").and_then(Value::as_str), contents, recv_ms).await,
+            "bbo" => {
+                self.handle_bbo(
+                    val.get("id").and_then(Value::as_str),
+                    contents,
+                    recv_ms,
+                    msg_type == "subscribed",
+                )
+                .await
+            }
             "marketAttributes" => self.handle_market_attributes(contents).await,
             "marketUpdates" => self.handle_market_updates(contents).await,
             "oraclePrices" => self.handle_oracle_prices(contents).await,
@@ -184,6 +214,7 @@ impl ArcusMarketStore {
         symbol: Option<&str>,
         contents: &Value,
         recv_ms: u64,
+        is_snapshot: bool,
     ) -> Vec<MarketWake> {
         let Some(sym) = symbol else { return Vec::new() };
         let Ok(bbo) = serde_json::from_value::<BboContents>(contents.clone()) else {
@@ -191,6 +222,14 @@ impl ArcusMarketStore {
         };
         let (Some(bid), Some(ask)) = (bbo.best_bid, bbo.best_ask) else {
             return Vec::new();
+        };
+
+        // Exchange `timestamp` is Unix microseconds. Snapshot subscribe frames are
+        // not a delivery-lag sample; incremental `channel_data` frames are.
+        let delivery_lag_ms = if is_snapshot {
+            0
+        } else {
+            recv_ms.saturating_sub(bbo.timestamp / 1_000)
         };
 
         let mut st = self.inner.write().await;
@@ -206,6 +245,7 @@ impl ArcusMarketStore {
                 best_ask_size: ask.size,
                 exchange_ts_us: bbo.timestamp,
                 recv_ms,
+                delivery_lag_ms,
                 last_sequence_id: bbo.last_sequence_id,
             },
         );
@@ -424,10 +464,11 @@ pub fn spawn_arcus_public_ws_task(
                         continue;
                     }
                     info!(symbols = ?symbols, "Arcus public WS subscribed");
+                    store.touch_ws_rx(now_ms()).await;
 
                     let rotate_sleep = tokio::time::sleep(rotate_dur);
                     tokio::pin!(rotate_sleep);
-                    let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
+                    let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
                     ping_interval.tick().await;
 
                     loop {
@@ -447,6 +488,7 @@ pub fn spawn_arcus_public_ws_task(
                                 match msg {
                                     Some(Ok(Message::Text(txt))) => {
                                         let recv_ms = now_ms();
+                                        store.touch_ws_rx(recv_ms).await;
                                         if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                                             for wake in store.apply_ws_message(&val, recv_ms).await {
                                                 let _ = wake_tx.send(wake);
@@ -455,6 +497,9 @@ pub fn spawn_arcus_public_ws_task(
                                     }
                                     Some(Ok(Message::Ping(p))) => {
                                         let _ = ws.send(Message::Pong(p)).await;
+                                    }
+                                    Some(Ok(Message::Pong(_))) => {
+                                        store.touch_ws_rx(now_ms()).await;
                                     }
                                     Some(Ok(Message::Close(c))) => {
                                         warn!(close = ?c, "Arcus public WS closed by peer");
@@ -477,6 +522,7 @@ pub fn spawn_arcus_public_ws_task(
                 }
                 Err(e) => {
                     warn!(err = %e, backoff_ms, "Arcus public WS connect failed");
+                    store.mark_all_books_stale().await;
                 }
             }
             sleep(Duration::from_millis(backoff_ms)).await;
@@ -689,6 +735,122 @@ mod tests {
         let top = store.get_book_top(19, 10_015).await.unwrap();
         assert_eq!(top.best_bid, dec("43.80"));
         assert_eq!(top.best_ask, dec("43.81"));
-        assert_eq!(top.age_ms, 15);
+        // Public WS has not been marked live, so the book is stale.
+        assert_eq!(top.age_ms, u64::MAX);
+
+        store.touch_ws_rx(10_015).await;
+        let live = store.get_book_top(19, 10_015).await.unwrap();
+        assert_eq!(live.best_bid, dec("43.80"));
+        assert_eq!(live.best_ask, dec("43.81"));
+        // `subscribed` is a snapshot: exchange-timestamp lag is ignored.
+        assert_eq!(live.age_ms, 0);
+        assert_eq!(stored_delivery_lag(&store, 19).await, 0);
+    }
+
+    async fn stored_delivery_lag(store: &ArcusMarketStore, market_id: u32) -> u64 {
+        store
+            .inner
+            .read()
+            .await
+            .books
+            .get(&market_id)
+            .unwrap()
+            .delivery_lag_ms
+    }
+
+    fn crcl_bbo(msg_type: &str, ts_us: u64) -> Value {
+        json!({
+            "type": msg_type,
+            "channel": "bbo",
+            "id": "CRCL-USD",
+            "contents": {
+                "bestBid": {"price": "43.90", "size": "10.0"},
+                "bestAsk": {"price": "43.91", "size": "12.0"},
+                "timestamp": ts_us,
+                "lastSequenceId": 200
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn snapshot_bbo_delivery_lag_is_zero() {
+        let store = seeded_store().await;
+        // 20_000 ms recv minus 10_000 ms exchange time would be 10s if incremental.
+        let snap = crcl_bbo("subscribed", 10_000_000);
+        store.touch_ws_rx(20_000).await;
+        let wakes = store.apply_ws_message(&snap, 20_000).await;
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(stored_delivery_lag(&store, 19).await, 0);
+        let top = store.get_book_top(19, 20_000).await.unwrap();
+        assert_eq!(top.best_bid, dec("43.90"));
+        assert_eq!(top.best_ask, dec("43.91"));
+        assert_eq!(top.age_ms, 0);
+    }
+
+    #[tokio::test]
+    async fn incremental_bbo_sets_delivery_lag_from_exchange_ts() {
+        let store = seeded_store().await;
+        store.touch_ws_rx(10_250).await;
+        // timestamp is Unix microseconds: 10_000_000 us = 10_000 ms.
+        let incremental = crcl_bbo("channel_data", 10_000_000);
+        store.apply_ws_message(&incremental, 10_250).await;
+        assert_eq!(stored_delivery_lag(&store, 19).await, 250);
+        let top = store.get_book_top(19, 10_250).await.unwrap();
+        assert_eq!(top.age_ms, 250);
+        assert_eq!(top.best_bid, dec("43.90"));
+
+        // Exchange clock ahead of local recv saturates to zero lag.
+        let ahead = crcl_bbo("channel_data", 50_000_000);
+        store.apply_ws_message(&ahead, 10_250).await;
+        assert_eq!(stored_delivery_lag(&store, 19).await, 0);
+        assert_eq!(store.get_book_top(19, 10_250).await.unwrap().age_ms, 0);
+    }
+
+    #[tokio::test]
+    async fn silent_or_disconnected_ws_stales_book_until_touch() {
+        let store = seeded_store().await;
+        let recv_ms = 50_000u64;
+        store.touch_ws_rx(recv_ms).await;
+        // 49_800 ms exchange time → 200 ms delivery lag.
+        store
+            .apply_ws_message(&crcl_bbo("channel_data", 49_800_000), recv_ms)
+            .await;
+        assert_eq!(stored_delivery_lag(&store, 19).await, 200);
+
+        let still_live = store
+            .get_book_top(19, recv_ms + ArcusInnerState::PUBLIC_WS_MAX_SILENCE_MS)
+            .await
+            .unwrap();
+        assert_eq!(still_live.age_ms, 200);
+
+        let silent = store
+            .get_book_top(19, recv_ms + ArcusInnerState::PUBLIC_WS_MAX_SILENCE_MS + 1)
+            .await
+            .unwrap();
+        assert_eq!(silent.age_ms, u64::MAX);
+        assert_eq!(silent.best_bid, dec("43.90"));
+        assert_eq!(stored_delivery_lag(&store, 19).await, 200);
+
+        let touched_at = recv_ms + ArcusInnerState::PUBLIC_WS_MAX_SILENCE_MS + 1;
+        store.touch_ws_rx(touched_at).await;
+        let restored = store.get_book_top(19, touched_at).await.unwrap();
+        assert_eq!(restored.age_ms, 200);
+
+        store.mark_all_books_stale().await;
+        let disconnected = store.get_book_top(19, touched_at).await.unwrap();
+        assert_eq!(disconnected.age_ms, u64::MAX);
+        assert_eq!(disconnected.best_bid, dec("43.90"));
+        assert_eq!(stored_delivery_lag(&store, 19).await, u64::MAX);
+
+        // Touch clears the dead-socket flag. The invalidated lag stays until a new BBO.
+        store.touch_ws_rx(touched_at).await;
+        assert_eq!(store.get_book_top(19, touched_at).await.unwrap().age_ms, u64::MAX);
+
+        store
+            .apply_ws_message(&crcl_bbo("channel_data", 60_000_000), 60_040)
+            .await;
+        store.touch_ws_rx(60_040).await;
+        assert_eq!(stored_delivery_lag(&store, 19).await, 40);
+        assert_eq!(store.get_book_top(19, 60_040).await.unwrap().age_ms, 40);
     }
 }
