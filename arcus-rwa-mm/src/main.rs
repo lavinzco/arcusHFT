@@ -1,3 +1,5 @@
+mod live;
+mod telemetry;
 mod execution;
 mod marketdata;
 mod strategy;
@@ -91,7 +93,7 @@ async fn main() -> Result<()> {
         )
         .await?;
     } else if cli.live {
-        bail!("--live engine (Stage 2+3) not wired yet; complete testnet --probe-rtt first");
+        live::run_live(cli.env, &cfg).await?;
     } else {
         bail!("must specify one of --dry-run, --probe-rtt, or --live");
     }
