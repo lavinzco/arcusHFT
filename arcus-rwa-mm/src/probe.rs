@@ -1,8 +1,8 @@
 use crate::auth::arcus_sign::{ArcusSigner, Side, TimeInForce};
 use crate::config::{AppConfig, Credentials, NetworkEnv};
 use crate::protocol::{
-    BboContents, CancelOrderBody, MarketInfo, MarketsResponse, PlaceOrderBody, ScheduleCancelBody,
-    ServerTimeResponse, WsPostEnvelope, WsSignedRequest,
+    ws_ack_id_matches, BboContents, CancelOrderBody, MarketInfo, MarketsResponse, PlaceOrderBody,
+    ScheduleCancelBody, ServerTimeResponse, WsPostEnvelope, WsSignedRequest,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -305,7 +305,7 @@ pub async fn run_probe_rtt(
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
         raw_log_path: &Path,
-        req_id: &str,
+        req_id: u64,
         out_json: String,
     ) -> Result<(Value, f64)> {
         append_jsonl(
@@ -325,12 +325,7 @@ pub async fn run_probe_rtt(
                         raw_log_path,
                         &json!({"dir": "in", "ts_ns": now_ns(), "msg": v}),
                     )?;
-                    let msg_id_match = match v.get("id") {
-                        Some(Value::String(s)) => s == req_id,
-                        Some(Value::Number(n)) => n.to_string() == req_id,
-                        _ => false,
-                    };
-                    if msg_id_match && v.get("channel").is_none() {
+                    if ws_ack_id_matches(&v, req_id) && v.get("channel").is_none() {
                         return Ok((v, t0.elapsed().as_secs_f64() * 1000.0));
                     }
                 }
@@ -346,11 +341,17 @@ pub async fn run_probe_rtt(
         bail!("timeout waiting for WS ack {req_id}")
     }
 
+    // Unique JSON-integer ids. String labels ("p-1", "c-1", "sc-arm") are
+    // rejected on type "get"/"post", and each place/cancel/scheduleCancel
+    // needs its own id so acks cannot cross-match.
+    let mut next_req_id: u64 = 1;
+
     for i in 1..=rounds {
         let ts_ns = now_ns();
         let good_til_us = (ts_ns / 1_000) + 600_000_000; // +10 分钟（微秒）
         let cid = format!("probe-{:x}-{i}", ts_ns & 0xffff_ffff);
-        let place_req_id = format!("p-{i}");
+        let place_req_id = next_req_id;
+        next_req_id += 1;
 
         let sign_payload = signer.build_place_payload(
             mkt.market_id,
@@ -384,7 +385,7 @@ pub async fn run_probe_rtt(
 
         let env_msg = WsPostEnvelope {
             msg_type: "post",
-            id: place_req_id.clone(),
+            id: place_req_id,
             request: WsSignedRequest {
                 action: "placeOrder",
                 payload: body,
@@ -397,7 +398,7 @@ pub async fn run_probe_rtt(
         let (place_ack, place_rtt) = send_and_wait_ack(
             &mut ws,
             &raw_log_path,
-            &place_req_id,
+            place_req_id,
             serde_json::to_string(&env_msg)?,
         )
         .await?;
@@ -418,7 +419,8 @@ pub async fn run_probe_rtt(
 
         // 立即撤单
         let cancel_ts_ns = now_ns();
-        let cancel_req_id = format!("c-{i}");
+        let cancel_req_id = next_req_id;
+        next_req_id += 1;
         let (cancel_sign, cancel_body) = if cancel_by_client_id {
             let sp = signer.build_cancel_payload(mkt.market_id, None, Some(&cid), cancel_ts_ns)?;
             let cb = CancelOrderBody {
@@ -450,7 +452,7 @@ pub async fn run_probe_rtt(
         let (_cc, csig) = signer.sign_scheme1(&cancel_sign)?;
         let c_env = WsPostEnvelope {
             msg_type: "post",
-            id: cancel_req_id.clone(),
+            id: cancel_req_id,
             request: WsSignedRequest {
                 action: "cancelOrder",
                 payload: cancel_body,
@@ -462,7 +464,7 @@ pub async fn run_probe_rtt(
         let (cancel_ack, cancel_rtt) = send_and_wait_ack(
             &mut ws,
             &raw_log_path,
-            &cancel_req_id,
+            cancel_req_id,
             serde_json::to_string(&c_env)?,
         )
         .await?;
@@ -497,9 +499,11 @@ pub async fn run_probe_rtt(
         };
         let arm_val = serde_json::to_value(&arm_body)?;
         let (_pre, arm_sig) = signer.sign_scheme2(arm_ts, "scheduleCancel", Some(&arm_val))?;
+        let arm_req_id = next_req_id;
+        next_req_id += 1;
         let arm_env = WsPostEnvelope {
             msg_type: "post",
-            id: "sc-arm".to_owned(),
+            id: arm_req_id,
             request: WsSignedRequest {
                 action: "scheduleCancel",
                 payload: arm_body,
@@ -511,7 +515,7 @@ pub async fn run_probe_rtt(
         let arm_res = send_and_wait_ack(
             &mut ws,
             &raw_log_path,
-            "sc-arm",
+            arm_req_id,
             serde_json::to_string(&arm_env)?,
         )
         .await;
@@ -532,9 +536,10 @@ pub async fn run_probe_rtt(
         let disarm_val = serde_json::to_value(&disarm_body)?;
         let (_pre2, disarm_sig) =
             signer.sign_scheme2(disarm_ts, "scheduleCancel", Some(&disarm_val))?;
+        let disarm_req_id = next_req_id;
         let disarm_env = WsPostEnvelope {
             msg_type: "post",
-            id: "sc-disarm".to_owned(),
+            id: disarm_req_id,
             request: WsSignedRequest {
                 action: "scheduleCancel",
                 payload: disarm_body,
@@ -546,7 +551,7 @@ pub async fn run_probe_rtt(
         let (disarm_ack, disarm_rtt) = send_and_wait_ack(
             &mut ws,
             &raw_log_path,
-            "sc-disarm",
+            disarm_req_id,
             serde_json::to_string(&disarm_env)?,
         )
         .await?;
