@@ -190,6 +190,31 @@ fn compute_safe_probe_order(
     Ok((px, qty))
 }
 
+/// Longest calendar month, in epoch microseconds.
+///
+/// Arcus mainnet rejects a nearer `goodTilTime` with
+/// `400 InvalidField: "goodTilTime must be at least one month in the future"`.
+/// Thirty-one days covers a 30-day month and a calendar-month add, whose
+/// normalized result is never more than 31 days ahead.
+const PROBE_GTT_ONE_MONTH_US: u64 = 31 * 24 * 60 * 60 * 1_000_000;
+
+/// Host clock versus the exchange clock, plus the delay before validation.
+/// The probe stamps `goodTilTime` from the local clock. A host that is behind
+/// the exchange fails the one-month check if the offset is exact. One hour is
+/// above NTP skew and request latency, and it does not add another month.
+const PROBE_GTT_SKEW_MARGIN_US: u64 = 60 * 60 * 1_000_000;
+
+/// `goodTilTime` for a probe order, as epoch microseconds.
+///
+/// The previous probe offset was `+600_000_000` µs (10 minutes). Testnet
+/// accepted it; mainnet does not. Only the probe path uses this helper.
+fn probe_good_til_time_us(now_ns: u64) -> Result<u64> {
+    let now_us = now_ns / 1_000;
+    now_us
+        .checked_add(PROBE_GTT_ONE_MONTH_US + PROBE_GTT_SKEW_MARGIN_US)
+        .ok_or_else(|| anyhow!("probe goodTilTime overflow"))
+}
+
 /// 2. --probe-rtt：在买一下方 4% 用 ~$10 跑 10 轮 ALO place -> cancel + 1 次 scheduleCancel 武装/解除闭环
 pub async fn run_probe_rtt(
     env: NetworkEnv,
@@ -348,7 +373,7 @@ pub async fn run_probe_rtt(
 
     for i in 1..=rounds {
         let ts_ns = now_ns();
-        let good_til_us = (ts_ns / 1_000) + 600_000_000; // +10 分钟（微秒）
+        let good_til_us = probe_good_til_time_us(ts_ns)?;
         let cid = format!("probe-{:x}-{i}", ts_ns & 0xffff_ffff);
         let place_req_id = next_req_id;
         next_req_id += 1;
@@ -586,4 +611,52 @@ fn print_rtt_summary(label: &str, samples: &mut [f64]) {
         max_ms = format!("{max:.2}"),
         "RTT summary"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{probe_good_til_time_us, PROBE_GTT_ONE_MONTH_US, PROBE_GTT_SKEW_MARGIN_US};
+
+    /// The offset mainnet rejected on 2026-12-05.
+    const REJECTED_TEN_MINUTE_OFFSET_US: u64 = 600_000_000;
+
+    #[test]
+    fn probe_good_til_time_is_one_month_plus_skew_margin() {
+        let now_ns = 1_796_442_252_334_467_019_u64;
+        let now_us = now_ns / 1_000;
+        let gtt = probe_good_til_time_us(now_ns).unwrap();
+
+        assert_eq!(
+            gtt,
+            now_us + PROBE_GTT_ONE_MONTH_US + PROBE_GTT_SKEW_MARGIN_US
+        );
+        assert!(gtt >= now_us + PROBE_GTT_ONE_MONTH_US);
+        assert!(gtt - (now_us + PROBE_GTT_ONE_MONTH_US) >= PROBE_GTT_SKEW_MARGIN_US);
+
+        let ten_minute = now_us + REJECTED_TEN_MINUTE_OFFSET_US;
+        assert!(ten_minute < now_us + PROBE_GTT_ONE_MONTH_US);
+        assert!(gtt > ten_minute);
+    }
+
+    #[test]
+    fn probe_gtt_floor_is_a_full_month_and_the_margin_stays_small() {
+        assert_eq!(PROBE_GTT_ONE_MONTH_US, 31 * 24 * 60 * 60 * 1_000_000);
+        assert!(PROBE_GTT_ONE_MONTH_US > 30 * 24 * 60 * 60 * 1_000_000);
+        assert!(PROBE_GTT_SKEW_MARGIN_US >= 60 * 60 * 1_000_000);
+        assert!(PROBE_GTT_SKEW_MARGIN_US < 24 * 60 * 60 * 1_000_000);
+        assert!(REJECTED_TEN_MINUTE_OFFSET_US < PROBE_GTT_ONE_MONTH_US);
+    }
+
+    #[test]
+    fn microsecond_truncation_does_not_drop_below_the_month_floor() {
+        let now_ns = 1_700_000_000_000_000_999_u64;
+        let gtt = probe_good_til_time_us(now_ns).unwrap();
+        let truncated_us = now_ns / 1_000;
+        assert_eq!(
+            gtt - truncated_us,
+            PROBE_GTT_ONE_MONTH_US + PROBE_GTT_SKEW_MARGIN_US
+        );
+        let lead_from_truncated_ns = gtt.saturating_mul(1_000) - truncated_us.saturating_mul(1_000);
+        assert!(lead_from_truncated_ns / 1_000 >= PROBE_GTT_ONE_MONTH_US);
+    }
 }
